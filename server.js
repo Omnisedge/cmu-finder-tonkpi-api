@@ -161,6 +161,16 @@ function estSuperviseurOuCe(role, agence) {
   );
 }
 
+function estGestionnaireOuSuperviseur(role, agence) {
+  const roleNorm = normaliserTexte(role || "");
+  return (
+    estSuperviseurOuCe(role, agence) ||
+    roleNorm === "GESTIONNAIRE" ||
+    roleNorm === "GEST" ||
+    roleNorm === "GESTION"
+  );
+}
+
 function echapperCsv(val) {
   const s = val === null || val === undefined ? "" : String(val);
   if (/[",\r\n]/.test(s)) {
@@ -868,8 +878,8 @@ app.get("/api/historique", async (req, res) => {
 app.post("/api/cartes/import", async (req, res) => {
   const client = await pool.connect();
   try {
-    if (!estSuperviseurOuCe(req.body.role, req.body.agence)) {
-      return res.status(403).json({ message: "Accès réservé aux profils SUP et CE." });
+    if (!estGestionnaireOuSuperviseur(req.body.role, req.body.agence)) {
+      return res.status(403).json({ message: "Accès réservé aux profils SUP, CE et GESTIONNAIRE." });
     }
 
     const lignes = Array.isArray(req.body.cartes) ? req.body.cartes : [];
@@ -1006,8 +1016,8 @@ app.get("/api/surveycto/export", async (req, res) => {
   try {
     const role = req.query.role || "";
     const agenceQuery = req.query.agence || "";
-    if (!estSuperviseurOuCe(role, agenceQuery)) {
-      return res.status(403).json({ message: "Accès réservé aux profils SUP et CE." });
+    if (!estGestionnaireOuSuperviseur(role, agenceQuery)) {
+      return res.status(403).json({ message: "Accès réservé aux profils SUP, CE et GESTIONNAIRE." });
     }
 
     const q = await pool.query(
@@ -1068,8 +1078,8 @@ app.get("/api/surveycto/export", async (req, res) => {
 app.post("/api/surveycto/sync", async (req, res) => {
   const client = await pool.connect();
   try {
-    if (!estSuperviseurOuCe(req.body.role, req.body.agence)) {
-      return res.status(403).json({ message: "Accès réservé aux profils SUP et CE." });
+    if (!estGestionnaireOuSuperviseur(req.body.role, req.body.agence)) {
+      return res.status(403).json({ message: "Accès réservé aux profils SUP, CE et GESTIONNAIRE." });
     }
 
     const soumissions = Array.isArray(req.body.soumissions) ? req.body.soumissions : [];
