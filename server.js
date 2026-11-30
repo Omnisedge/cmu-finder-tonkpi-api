@@ -203,7 +203,7 @@ function echapperCsv(val) {
 
 // --- Route de santé ---
 app.get("/api/health", (req, res) => {
-  res.json({ ok: true, service: "CMU FINDER TONKPI API", version: "3.9-IN-SITU" });
+  res.json({ ok: true, service: "CMU FINDER TONKPI API", version: "4.0-IN-SITU" });
 });
 
 // --- 1. Connexion ---
@@ -678,7 +678,7 @@ app.post("/api/cartes/ajouter-in-situ", async (req, res) => {
         agenceNorm: departement,
         sousPrefecture: departement,
         lieuPrecis: h.LIEU_PRECIS || lieuPrecis,
-        statut: `Carte Retirée par ${h.RETIRE_PAR} le ${formaterDateFR(h.DATE_REITRAIT || h.DATE_RETRAIT)}`,
+        statut: `Carte Retirée par ${h.RETIRE_PAR} le ${formaterDateFR(h.DATE_RETRAIT)}`,
         retirePar: h.RETIRE_PAR,
         dateRetrait: formaterDateFR(h.DATE_RETRAIT),
         agenceRetrait: agenceAgent,
