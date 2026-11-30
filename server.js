@@ -11,7 +11,10 @@ app.use(express.json({ limit: "15mb" }));
 
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
-  ssl: { rejectUnauthorized: false }
+  ssl: { rejectUnauthorized: false },
+  max: 10,
+  idleTimeoutMillis: 30000,
+  connectionTimeoutMillis: 10000
 });
 
 // --- Helpers métier ---
@@ -109,6 +112,25 @@ function formaterDateFR(val) {
   return val.toString().trim();
 }
 
+function formaterDateHeureAbidjan() {
+  const now = new Date();
+  const parts = new Intl.DateTimeFormat("fr-FR", {
+    timeZone: "Africa/Abidjan",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false
+  }).formatToParts(now);
+
+  const map = {};
+  for (const p of parts) {
+    if (p.type !== "literal") map[p.type] = p.value;
+  }
+  return `${map.day}/${map.month}/${map.year} ${map.hour}:${map.minute}`;
+}
+
 function extraireAgenceDemandeur(statutStr) {
   if (!statutStr) return "";
   const up = normaliserTexte(statutStr);
@@ -181,7 +203,7 @@ function echapperCsv(val) {
 
 // --- Route de santé ---
 app.get("/api/health", (req, res) => {
-  res.json({ ok: true, service: "CMU FINDER TONKPI API", version: "3.7-CLEAN-AGENCE-SP" });
+  res.json({ ok: true, service: "CMU FINDER TONKPI API", version: "3.8-STAGING-RETRAIT" });
 });
 
 // --- 1. Connexion ---
@@ -566,13 +588,15 @@ app.get("/api/stats", async (req, res) => {
       "ZOUAN-HOUNIEN": 0
     };
 
-    const allAgRes = await pool.query(`SELECT "AGENCE" FROM cartes`);
-    const totalRegional = allAgRes.rows.length;
+    const allAgRes = await pool.query(`SELECT "AGENCE", COUNT(*)::int AS total FROM cartes GROUP BY "AGENCE"`);
+    let totalRegional = 0;
 
     for (const r of allAgRes.rows) {
+      const cnt = Number(r.total) || 0;
+      totalRegional += cnt;
       for (const dept of Object.keys(parDepartement)) {
         if (agenceContient(r.AGENCE, dept)) {
-          parDepartement[dept] += 1;
+          parDepartement[dept] += cnt;
         }
       }
     }
@@ -767,7 +791,7 @@ app.post("/api/reacheminement/expedier", async (req, res) => {
   }
 });
 
-// --- 5. Retrait en transaction SQL ---
+// --- 5a. Retrait atomique via enregistrer_retrait_carte (route existante /api/cartes/retirer) ---
 app.post("/api/cartes/retirer", async (req, res) => {
   const client = await pool.connect();
   try {
@@ -775,7 +799,11 @@ app.post("/api/cartes/retirer", async (req, res) => {
     const retirePar = (req.body.retirePar || "").toString().trim();
     const telFormate = formaterTelephone10(req.body.telephoneRetrait);
     const agenceRetrait = normaliserAgence(req.body.agenceAgent);
+    const dateFormatee = formaterDateHeureAbidjan();
 
+    if (!Number.isInteger(idCarte) || idCarte <= 0) {
+      return res.status(400).json({ message: "Identifiant de carte invalide." });
+    }
     if (!retirePar || !/^\d{10}$/.test(telFormate)) {
       return res
         .status(400)
@@ -784,53 +812,110 @@ app.post("/api/cartes/retirer", async (req, res) => {
 
     await client.query("BEGIN");
 
-    const sel = await client.query(
-      `SELECT id, "RANGEMENT", "NUM_SECU", "NOM", "PRENOMS", "DATE_NAISSANCE", "NUMERO", "AGENCE", "SOUS-PREFECTURE", "LIEU_PRECIS"
-       FROM cartes WHERE id = $1 FOR UPDATE`,
-      [idCarte]
+    const { rows } = await client.query(
+      `SELECT carte_id, nouveau_statut, historique_id, deja_retiree
+       FROM enregistrer_retrait_carte($1, $2, $3, $4, $5, $6)`,
+      [idCarte, "RETIREE", retirePar, telFormate, dateFormatee, agenceRetrait]
     );
 
-    if (sel.rows.length === 0) {
+    const resFn = rows[0];
+    if (!resFn) {
       await client.query("ROLLBACK");
       return res.status(404).json({ message: "Carte introuvable ou déjà retirée." });
     }
 
-    const c = sel.rows[0];
-    const now = new Date();
-    const pad = (n) => String(n).padStart(2, "0");
-    const dateFormatee = `${pad(now.getDate())}/${pad(now.getMonth() + 1)}/${now.getFullYear()} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
-    const agOrigMaj = normaliserAgence(c.AGENCE) || (c.AGENCE || "").toString().trim();
-    const sousPrefMaj = normaliserTexte(c["SOUS-PREFECTURE"] || "") || normaliserTexte(c.LIEU_PRECIS || "") || agOrigMaj;
+    if (resFn.deja_retiree) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ message: "Carte introuvable ou déjà retirée." });
+    }
 
-    await client.query(
-      `INSERT INTO historique (
-        "RANGEMENT", "NUM_SECU", "NOM", "PRENOMS", "DATE_NAISSANCE", "NUMERO", "AGENCE", "SOUS-PREFECTURE", "LIEU_PRECIS",
-        "RETIRE_PAR", "TELEPHONE_RETRAIT", "DATE_RETRAIT", "AGENCE_RETRAIT"
-      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
-      [
-        c.RANGEMENT || "",
-        formaterNumSecu(c.NUM_SECU, c.NUMERO),
-        c.NOM || "",
-        c.PRENOMS || "",
-        formaterDateFR(c.DATE_NAISSANCE),
-        c.NUMERO || "",
-        agOrigMaj,
-        sousPrefMaj,
-        c.LIEU_PRECIS || "",
-        retirePar,
-        telFormate,
-        dateFormatee,
-        agenceRetrait
-      ]
-    );
-
+    // Conserve le comportement d'archivage hors table active CARTES
     await client.query(`DELETE FROM cartes WHERE id = $1`, [idCarte]);
     await client.query("COMMIT");
 
-    res.json({ message: "Succès : Carte retirée et archivée dans l'HISTORIQUE." });
+    res.json({
+      success: true,
+      historiqueId: resFn.historique_id,
+      message: "Succès : Carte retirée et archivée dans l'HISTORIQUE."
+    });
   } catch (err) {
     await client.query("ROLLBACK");
+    if (String(err.message || "").includes("Carte introuvable")) {
+      return res.status(404).json({ message: "Carte introuvable ou déjà retirée." });
+    }
     res.status(500).json({ message: "Erreur lors du retrait : " + err.message });
+  } finally {
+    client.release();
+  }
+});
+
+// --- 5b. Retrait ciblé par ID (mise à jour statut + historique sans recharger toute la liste) ---
+app.post("/api/cartes/:id/retrait", async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const carteId = Number.parseInt(req.params.id, 10);
+    if (!Number.isInteger(carteId) || carteId <= 0) {
+      return res.status(400).json({ ok: false, message: "Identifiant de carte invalide." });
+    }
+
+    const retirePar = (req.body.retire_par || req.body.retirePar || "").toString().trim();
+    const telFormate = formaterTelephone10(req.body.telephone_retrait || req.body.telephoneRetrait || "");
+    const agenceRetrait = normaliserAgence(req.body.agence_retrait || req.body.agenceAgent || "");
+    const dateRetrait = (req.body.date_retrait || req.body.dateRetrait || "").toString().trim() || formaterDateHeureAbidjan();
+    const statutCible = (req.body.statut || "RETIREE").toString().trim() || "RETIREE";
+
+    if (!retirePar) {
+      return res.status(400).json({
+        ok: false,
+        message: "Le nom de la personne qui retire la carte est requis."
+      });
+    }
+
+    await client.query("BEGIN");
+
+    const { rows: retraitRows } = await client.query(
+      `SELECT carte_id, nouveau_statut, historique_id, deja_retiree
+       FROM enregistrer_retrait_carte($1, $2, $3, $4, $5, $6)`,
+      [carteId, statutCible, retirePar, telFormate, dateRetrait, agenceRetrait]
+    );
+
+    const result = retraitRows[0];
+
+    const { rows: carteRows } = await client.query(
+      `SELECT id, "RANGEMENT", "NUM_SECU", "NOM", "PRENOMS", "DATE_NAISSANCE", "NUMERO", "AGENCE", "SOUS-PREFECTURE", "LIEU_PRECIS", "STATUT_TRANSFERT"
+       FROM cartes WHERE id = $1`,
+      [carteId]
+    );
+
+    let historiqueItem = null;
+    if (result?.historique_id) {
+      const { rows: histRows } = await client.query(
+        `SELECT * FROM historique WHERE id = $1`,
+        [result.historique_id]
+      );
+      historiqueItem = histRows[0] || null;
+    }
+
+    await client.query("COMMIT");
+
+    return res.status(result?.deja_retiree ? 409 : 200).json({
+      ok: !result?.deja_retiree,
+      deja_retiree: Boolean(result?.deja_retiree),
+      message: result?.deja_retiree
+        ? "Cette carte est déjà marquée comme retirée."
+        : "Retrait enregistré avec succès.",
+      carte: carteRows[0] || null,
+      historique: historiqueItem
+    });
+  } catch (err) {
+    await client.query("ROLLBACK");
+    if (String(err.message || "").includes("Carte introuvable")) {
+      return res.status(404).json({ ok: false, message: "Carte introuvable en base." });
+    }
+    return res.status(500).json({
+      ok: false,
+      message: "Erreur serveur lors de l'enregistrement du retrait : " + err.message
+    });
   } finally {
     client.release();
   }
@@ -1008,6 +1093,82 @@ app.post("/api/cartes/import", async (req, res) => {
     res.status(500).json({ message: "Erreur lors de l'import : " + err.message });
   } finally {
     client.release();
+  }
+});
+
+// --- 7b. Finaliser un lot importé dans cartes_staging + récupérer les logs ---
+app.post("/api/import/finaliser", async (req, res) => {
+  try {
+    if (!estGestionnaireOuSuperviseur(req.body.role, req.body.agence)) {
+      return res.status(403).json({ message: "Accès réservé aux profils SUP, CE et GESTIONNAIRE." });
+    }
+
+    const lotNom = (req.body.lot_nom || req.body.lotNom || "").toString().trim() || `LOT_${Date.now()}`;
+
+    const { rows } = await pool.query(
+      `SELECT lignes_lues, lignes_inserees, lignes_rejetees, lignes_avec_avertissement
+       FROM importer_cartes_staging($1)`,
+      [lotNom]
+    );
+
+    const { rows: logs } = await pool.query(
+      `SELECT id, date_import, lot_nom, ligne_csv, niveau, raison_rejet, donnees_brutes
+       FROM import_logs
+       WHERE lot_nom = $1
+       ORDER BY id ASC
+       LIMIT 300`,
+      [lotNom]
+    );
+
+    return res.json({
+      ok: true,
+      lot_nom: lotNom,
+      bilan: rows[0] || {
+        lignes_lues: 0,
+        lignes_inserees: 0,
+        lignes_rejetees: 0,
+        lignes_avec_avertissement: 0
+      },
+      logs
+    });
+  } catch (err) {
+    return res.status(500).json({
+      ok: false,
+      message: "Erreur lors du traitement de cartes_staging : " + err.message
+    });
+  }
+});
+
+// --- 7c. Consulter l'historique détaillé des anomalies d'import ---
+app.get("/api/import/logs", async (req, res) => {
+  try {
+    if (!estGestionnaireOuSuperviseur(req.query.role, req.query.agence)) {
+      return res.status(403).json({ message: "Accès réservé aux profils SUP, CE et GESTIONNAIRE." });
+    }
+
+    const lotNom = (req.query.lot_nom || req.query.lotNom || "").toString().trim();
+    const q = lotNom
+      ? await pool.query(
+          `SELECT id, date_import, lot_nom, ligne_csv, niveau, raison_rejet, donnees_brutes
+           FROM import_logs
+           WHERE lot_nom = $1
+           ORDER BY id DESC
+           LIMIT 500`,
+          [lotNom]
+        )
+      : await pool.query(
+          `SELECT id, date_import, lot_nom, ligne_csv, niveau, raison_rejet, donnees_brutes
+           FROM import_logs
+           ORDER BY id DESC
+           LIMIT 200`
+        );
+
+    return res.json({ ok: true, logs: q.rows });
+  } catch (err) {
+    return res.status(500).json({
+      ok: false,
+      message: "Erreur lecture import_logs : " + err.message
+    });
   }
 });
 
@@ -1306,7 +1467,7 @@ app.post("/api/terrain/sync", async (req, res) => {
       const agenceRetrait =
         normaliserTexte(item.agenceRetrait || "") || `${agCarte}-(${identifiantAgent})`;
       const dateRetrait =
-        (item.dateRetrait || "").toString().trim() || formaterDateFR(new Date());
+        (item.dateRetrait || "").toString().trim() || formaterDateHeureAbidjan();
 
       if (!retirePar || !/^\d{10}$/.test(telFormate)) {
         erreurs++;
@@ -1413,3 +1574,14 @@ app.post("/api/terrain/sync", async (req, res) => {
 app.listen(PORT, () => {
   console.log(`API CMU FINDER TONKPI démarrée sur le port ${PORT}`);
 });
+```[cite: 1]
+
+---
+
+### Points importants et suites pour la bonne marche du site
+
+* **Fichier suivant à modifier :** après avoir enregistré ce **`server.js`** et redémarré votre service Node.js, mettez à jour votre **code front-end** (votre fichier JS client) pour qu'après la validation d'un retrait (`/api/cartes/retirer` ou `/api/cartes/:id/retrait`), il retire/mette à jour uniquement la ligne concernée dans le DOM et dans `localStorage` au lieu de rappeler `/api/terrain/cartes` ou `/api/stats` sur toute la base[cite: 1].
+* **Vérification des variables d'environnement :** assurez-vous que `DATABASE_URL` est bien définie sur votre hébergeur et pointe vers la base Supabase où ont été créées `importer_cartes_staging`, `enregistrer_retrait_carte` et `import_logs`[cite: 1].
+* **Éviter les appels répétés sur `/api/stats` :** dans `GET /api/stats`, j'ai déjà regroupé les comptes par `AGENCE` directement côté SQL (`GROUP BY "AGENCE"`), ce qui réduit le volume transféré sur 40 000+ cartes[cite: 1].
+
+<FollowUp label="Voulez-vous que je vous montre comment mettre à jour votre front-end pour éviter tout rechargement complet après un retrait ?" query="Montre-moi comment adapter mon code front-end pour mettre à jour uniquement la liste locale et localStorage après un retrait de carte."/>
