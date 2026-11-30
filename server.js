@@ -1574,14 +1574,3 @@ app.post("/api/terrain/sync", async (req, res) => {
 app.listen(PORT, () => {
   console.log(`API CMU FINDER TONKPI démarrée sur le port ${PORT}`);
 });
-```[cite: 1]
-
----
-
-### Points importants et suites pour la bonne marche du site
-
-* **Fichier suivant à modifier :** après avoir enregistré ce **`server.js`** et redémarré votre service Node.js, mettez à jour votre **code front-end** (votre fichier JS client) pour qu'après la validation d'un retrait (`/api/cartes/retirer` ou `/api/cartes/:id/retrait`), il retire/mette à jour uniquement la ligne concernée dans le DOM et dans `localStorage` au lieu de rappeler `/api/terrain/cartes` ou `/api/stats` sur toute la base[cite: 1].
-* **Vérification des variables d'environnement :** assurez-vous que `DATABASE_URL` est bien définie sur votre hébergeur et pointe vers la base Supabase où ont été créées `importer_cartes_staging`, `enregistrer_retrait_carte` et `import_logs`[cite: 1].
-* **Éviter les appels répétés sur `/api/stats` :** dans `GET /api/stats`, j'ai déjà regroupé les comptes par `AGENCE` directement côté SQL (`GROUP BY "AGENCE"`), ce qui réduit le volume transféré sur 40 000+ cartes[cite: 1].
-
-<FollowUp label="Voulez-vous que je vous montre comment mettre à jour votre front-end pour éviter tout rechargement complet après un retrait ?" query="Montre-moi comment adapter mon code front-end pour mettre à jour uniquement la liste locale et localStorage après un retrait de carte."/>
