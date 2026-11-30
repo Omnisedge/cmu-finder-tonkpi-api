@@ -203,7 +203,7 @@ function echapperCsv(val) {
 
 // --- Route de santé ---
 app.get("/api/health", (req, res) => {
-  res.json({ ok: true, service: "CMU FINDER TONKPI API", version: "3.8-STAGING-RETRAIT" });
+  res.json({ ok: true, service: "CMU FINDER TONKPI API", version: "3.9-IN-SITU" });
 });
 
 // --- 1. Connexion ---
@@ -575,6 +575,137 @@ app.get("/api/cartes/recherche", async (req, res) => {
   }
 });
 
+// --- 2b. Ajouter une carte produite localement (IN SITU) directement retirée ---
+app.post("/api/cartes/ajouter-in-situ", async (req, res) => {
+  try {
+    const nom = (req.body.nom || "").toString().trim().toUpperCase();
+    const prenoms = (req.body.prenoms || "").toString().trim().toUpperCase();
+    const numSecu = (req.body.numSecu || req.body.num_secu || "").toString().trim().toUpperCase();
+    const dateNaissance = (req.body.dateNaissance || req.body.date_naissance || "").toString().trim();
+    const telFormate = formaterTelephone10(req.body.telephone || req.body.telephoneRetrait || "");
+    const departement = normaliserAgence(req.body.agence || "MAN") || "MAN";
+    const lieuPrecis = (req.body.lieuPrecis || req.body.lieu_precis || "IN SITU").toString().trim().toUpperCase() || "IN SITU";
+    const rangementSaisi = (req.body.rangement || "").toString().trim().toUpperCase();
+    const rangement = rangementSaisi || "IN SITU";
+    const retirePar = (req.body.retirePar || req.body.retire_par || "").toString().trim().toUpperCase();
+    const agenceAgent = normaliserAgence(req.body.agenceAgent || departement) || departement;
+    const dateRetrait = formaterDateHeureAbidjan();
+
+    if (!nom || !prenoms) {
+      return res.status(400).json({
+        success: false,
+        message: "Le nom et les prénoms sont obligatoires."
+      });
+    }
+
+    if (!retirePar) {
+      return res.status(400).json({
+        success: false,
+        message: "Veuillez indiquer par qui la carte est retirée (titulaire ou mandataire)."
+      });
+    }
+
+    if (!/^\d{10}$/.test(telFormate)) {
+      return res.status(400).json({
+        success: false,
+        message: "Le numéro de téléphone doit comporter exactement 10 chiffres."
+      });
+    }
+
+    if (numSecu) {
+      const existCarte = await pool.query(
+        `SELECT id, "NOM", "PRENOMS" FROM cartes WHERE UPPER(TRIM(COALESCE("NUM_SECU", ''))) = $1 LIMIT 1`,
+        [numSecu]
+      );
+      if (existCarte.rows.length > 0) {
+        return res.status(409).json({
+          success: false,
+          message: `Ce N° Sécu existe déjà dans le stock actif (${existCarte.rows[0].NOM || ""} ${existCarte.rows[0].PRENOMS || ""}).`
+        });
+      }
+
+      const existHist = await pool.query(
+        `SELECT id, "NOM", "PRENOMS", "RETIRE_PAR", "DATE_RETRAIT" FROM historique WHERE UPPER(TRIM(COALESCE("NUM_SECU", ''))) = $1 LIMIT 1`,
+        [numSecu]
+      );
+      if (existHist.rows.length > 0) {
+        return res.status(409).json({
+          success: false,
+          message: `Ce N° Sécu figure déjà dans l'historique des cartes retirées (${existHist.rows[0].NOM || ""} ${existHist.rows[0].PRENOMS || ""}).`
+        });
+      }
+    }
+
+    const numSecuFinal = numSecu || "Non renseigné";
+
+    const ins = await pool.query(
+      `INSERT INTO historique (
+        "RANGEMENT", "NUM_SECU", "NOM", "PRENOMS", "DATE_NAISSANCE", "NUMERO", "AGENCE", "SOUS-PREFECTURE", "LIEU_PRECIS",
+        "RETIRE_PAR", "TELEPHONE_RETRAIT", "DATE_RETRAIT", "AGENCE_RETRAIT"
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+      RETURNING id, "RANGEMENT", "NUM_SECU", "NOM", "PRENOMS", "DATE_NAISSANCE", "NUMERO", "AGENCE", "SOUS-PREFECTURE", "LIEU_PRECIS",
+                "RETIRE_PAR", "TELEPHONE_RETRAIT", "DATE_RETRAIT", "AGENCE_RETRAIT"`,
+      [
+        rangement,
+        numSecuFinal,
+        nom,
+        prenoms,
+        dateNaissance,
+        numSecu || "",
+        departement,
+        departement,
+        lieuPrecis,
+        retirePar,
+        telFormate,
+        dateRetrait,
+        agenceAgent
+      ]
+    );
+
+    const h = ins.rows[0];
+
+    return res.status(201).json({
+      success: true,
+      message: `Carte IN SITU enregistrée comme retirée par ${retirePar} (${departement}).`,
+      carteRecherche: {
+        ligneIndex: null,
+        rangement: h.RANGEMENT || rangement,
+        numSecu: formaterNumSecu(h.NUM_SECU, h.NUMERO),
+        nom: h.NOM || nom,
+        prenoms: h.PRENOMS || prenoms,
+        dateNaissance: formaterDateFR(h.DATE_NAISSANCE),
+        agence: departement,
+        agenceNorm: departement,
+        sousPrefecture: departement,
+        lieuPrecis: h.LIEU_PRECIS || lieuPrecis,
+        statut: `Carte Retirée par ${h.RETIRE_PAR} le ${formaterDateFR(h.DATE_REITRAIT || h.DATE_RETRAIT)}`,
+        retirePar: h.RETIRE_PAR,
+        dateRetrait: formaterDateFR(h.DATE_RETRAIT),
+        agenceRetrait: agenceAgent,
+        estRetiree: true
+      },
+      historiqueItem: {
+        nom: h.NOM || nom,
+        prenoms: h.PRENOMS || prenoms,
+        numSecu: formaterNumSecu(h.NUM_SECU, h.NUMERO),
+        agenceOrigine: departement,
+        agenceOrigineNorm: departement,
+        sousPrefecture: departement,
+        retirePar: h.RETIRE_PAR,
+        telephone: formaterTelephone10(h.TELEPHONE_RETRAIT),
+        dateRetrait: formaterDateFR(h.DATE_RETRAIT),
+        agenceRetrait: agenceAgent,
+        agenceRetraitNorm: agenceAgent
+      }
+    });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      message: "Erreur lors de l'enregistrement de la carte IN SITU : " + err.message
+    });
+  }
+});
+
 // --- 3. Statistiques de stock et réacheminements actifs ---
 app.get("/api/stats", async (req, res) => {
   try {
@@ -829,7 +960,6 @@ app.post("/api/cartes/retirer", async (req, res) => {
       return res.status(409).json({ message: "Carte introuvable ou déjà retirée." });
     }
 
-    // Conserve le comportement d'archivage hors table active CARTES
     await client.query(`DELETE FROM cartes WHERE id = $1`, [idCarte]);
     await client.query("COMMIT");
 
@@ -849,7 +979,7 @@ app.post("/api/cartes/retirer", async (req, res) => {
   }
 });
 
-// --- 5b. Retrait ciblé par ID (mise à jour statut + historique sans recharger toute la liste) ---
+// --- 5b. Retrait ciblé par ID ---
 app.post("/api/cartes/:id/retrait", async (req, res) => {
   const client = await pool.connect();
   try {
@@ -959,7 +1089,7 @@ app.get("/api/historique", async (req, res) => {
   }
 });
 
-// --- 7. Import massif de cartes (ignore les lignes entières déjà présentes) ---
+// --- 7. Import massif de cartes ---
 app.post("/api/cartes/import", async (req, res) => {
   const client = await pool.connect();
   try {
@@ -1000,7 +1130,6 @@ app.post("/api/cartes/import", async (req, res) => {
         item.sous_prefecture ||
         item.sousPrefecture ||
         item["sous-prefecture"] ||
-        item["sous_prefecture"] ||
         sousPrefDefaut ||
         "";
       const sousPrefecture = normaliserTexte(sousPrefRaw);
@@ -1367,7 +1496,7 @@ app.post("/api/surveycto/sync", async (req, res) => {
   }
 });
 
-// --- 10. Chargement du stock terrain (AGENCE contient cible ; SOUS-PREFECTURE contient localite) ---
+// --- 10. Chargement du stock terrain ---
 app.get("/api/terrain/cartes", async (req, res) => {
   try {
     const agenceBrute = (req.query.agence || "").toString().trim();
