@@ -112,6 +112,49 @@ function formaterDateFR(val) {
   return val.toString().trim();
 }
 
+function obtenirDateIsoAbidjan(offsetDays = 0) {
+  const ref = new Date(Date.now() + offsetDays * 24 * 60 * 60 * 1000);
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Africa/Abidjan",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  }).format(ref);
+}
+
+function extraireIsoDateAbidjan(val) {
+  if (!val) return "";
+  if (val instanceof Date && !isNaN(val.getTime())) {
+    return new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Africa/Abidjan",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit"
+    }).format(val);
+  }
+  const s = val.toString().trim();
+  // Format FR : JJ/MM/AAAA ou JJ/MM/AAAA HH:mm
+  const mFr = s.match(/^(\d{2})\/(\d{2})\/(\d{4})/);
+  if (mFr) {
+    return `${mFr[3]}-${mFr[2]}-${mFr[1]}`;
+  }
+  // Format ISO : AAAA-MM-JJ...
+  const mIso = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (mIso) {
+    return `${mIso[1]}-${mIso[2]}-${mIso[3]}`;
+  }
+  const parsed = new Date(s);
+  if (!isNaN(parsed.getTime())) {
+    return new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Africa/Abidjan",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit"
+    }).format(parsed);
+  }
+  return "";
+}
+
 function formaterDateHeureAbidjan() {
   const now = new Date();
   const parts = new Intl.DateTimeFormat("fr-FR", {
@@ -203,7 +246,7 @@ function echapperCsv(val) {
 
 // --- Route de santé ---
 app.get("/api/health", (req, res) => {
-  res.json({ ok: true, service: "CMU FINDER TONKPI API", version: "4.0-IN-SITU" });
+  res.json({ ok: true, service: "CMU FINDER TONKPI API", version: "4.1-HIST-LOT" });
 });
 
 // --- 1. Connexion ---
@@ -809,6 +852,57 @@ app.get("/api/stats", async (req, res) => {
   }
 });
 
+// --- 3b. Résumé de stock unifié (Bureau vs Terrain) ---
+app.get("/api/stock/resume", async (req, res) => {
+  try {
+    const agenceFiltre = normaliserAgence(req.query.agence || "");
+    const localiteFiltre = normaliserSousPrefecture(req.query.localite || req.query.sous_prefecture || "");
+
+    const q = await pool.query(
+      `SELECT "AGENCE", "SOUS-PREFECTURE", COUNT(*)::int AS total
+       FROM cartes
+       GROUP BY "AGENCE", "SOUS-PREFECTURE"`
+    );
+
+    let totalFiltre = 0;
+    let totalGlobal = 0;
+    const parAgence = {};
+    const parLocalite = {};
+
+    for (const r of q.rows) {
+      const cnt = Number(r.total) || 0;
+      totalGlobal += cnt;
+
+      const agNorm = normaliserAgence(r.AGENCE) || normaliserTexte(r.AGENCE || "NON_DEFINI");
+      const locNorm = normaliserSousPrefecture(r["SOUS-PREFECTURE"] || "") || agNorm;
+
+      parAgence[agNorm] = (parAgence[agNorm] || 0) + cnt;
+
+      const matchAgence = !agenceFiltre || agenceContient(r.AGENCE, agenceFiltre);
+      const matchLocalite = !localiteFiltre || locNorm.includes(localiteFiltre);
+
+      if (matchAgence) {
+        parLocalite[locNorm] = (parLocalite[locNorm] || 0) + cnt;
+      }
+      if (matchAgence && matchLocalite) {
+        totalFiltre += cnt;
+      }
+    }
+
+    res.json({
+      ok: true,
+      agence: agenceFiltre || "TOUTES",
+      localite: localiteFiltre || "TOUTES",
+      totalFiltre,
+      totalGlobal,
+      parAgence,
+      parLocalite
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, message: "Erreur résumé stock : " + err.message });
+  }
+});
+
 // --- 4a. Demander un réacheminement ---
 app.post("/api/reacheminement/demander", async (req, res) => {
   try {
@@ -1051,22 +1145,86 @@ app.post("/api/cartes/:id/retrait", async (req, res) => {
   }
 });
 
-// --- 6. Historique des cartes retirées ---
+// --- 6. Historique des cartes retirées (par défaut : date du jour Africa/Abidjan) ---
 app.get("/api/historique", async (req, res) => {
   try {
+    const todayIso = obtenirDateIsoAbidjan(0);
+    const yesterdayIso = obtenirDateIsoAbidjan(-1);
+    const sevenDaysAgoIso = obtenirDateIsoAbidjan(-6);
+
+    const periode = (req.query.periode || "").toString().trim().toLowerCase();
+    const allFlag = req.query.all === "true" || periode === "all";
+    const qRecherche = normaliserTexte(req.query.q || "");
+
+    let dateDebut = (req.query.date_debut || req.query.dateDebut || "").toString().trim();
+    let dateFin = (req.query.date_fin || req.query.dateFin || "").toString().trim();
+
+    if (!allFlag) {
+      if (periode === "yesterday" || periode === "hier") {
+        dateDebut = yesterdayIso;
+        dateFin = yesterdayIso;
+      } else if (periode === "7d" || periode === "semaine") {
+        dateDebut = sevenDaysAgoIso;
+        dateFin = todayIso;
+      } else {
+        if (!dateDebut && !dateFin) {
+          dateDebut = todayIso;
+          dateFin = todayIso;
+        } else if (dateDebut && !dateFin) {
+          dateFin = dateDebut;
+        } else if (!dateDebut && dateFin) {
+          dateDebut = dateFin;
+        }
+      }
+    }
+
+    const limite = Math.min(2000, Math.max(50, Number(req.query.limit) || (allFlag ? 1500 : 800)));
+
     const q = await pool.query(
-      `SELECT "RANGEMENT", "NUM_SECU", "NOM", "PRENOMS", "DATE_NAISSANCE", "NUMERO", "AGENCE", "SOUS-PREFECTURE", "LIEU_PRECIS",
+      `SELECT id, "RANGEMENT", "NUM_SECU", "NOM", "PRENOMS", "DATE_NAISSANCE", "NUMERO", "AGENCE", "SOUS-PREFECTURE", "LIEU_PRECIS",
               "RETIRE_PAR", "TELEPHONE_RETRAIT", "DATE_RETRAIT", "AGENCE_RETRAIT"
        FROM historique
        ORDER BY id DESC
-       LIMIT 500`
+       LIMIT $1`,
+      [allFlag ? limite : Math.max(limite, 2000)]
     );
 
-    const list = q.rows.map((h) => {
+    const list = [];
+    let totalInSitu = 0;
+    let totalStock = 0;
+
+    for (const h of q.rows) {
+      const isoDate = extraireIsoDateAbidjan(h.DATE_RETRAIT);
+
+      if (!allFlag && dateDebut && dateFin) {
+        if (!isoDate || isoDate < dateDebut || isoDate > dateFin) {
+          continue;
+        }
+      }
+
+      if (qRecherche) {
+        const hay = normaliserTexte(
+          `${h.NOM || ""} ${h.PRENOMS || ""} ${h.NUM_SECU || ""} ${h.NUMERO || ""} ${h.RETIRE_PAR || ""} ${h.TELEPHONE_RETRAIT || ""} ${h.RANGEMENT || ""}`
+        );
+        if (!hay.includes(qRecherche)) {
+          continue;
+        }
+      }
+
       const agOrig = normaliserAgence(h.AGENCE) || (h.AGENCE || "").toString().trim();
       const agRet = normaliserAgence(h.AGENCE_RETRAIT) || (h.AGENCE_RETRAIT || "").toString().trim();
-      return {
-        rangement: h.RANGEMENT || "",
+      const rangement = (h.RANGEMENT || "").toString().trim();
+      const lieuPrecis = (h.LIEU_PRECIS || "").toString().trim();
+      const estInSitu =
+        normaliserTexte(rangement).includes("IN SITU") ||
+        normaliserTexte(lieuPrecis).includes("IN SITU");
+
+      if (estInSitu) totalInSitu++;
+      else totalStock++;
+
+      list.push({
+        id: h.id,
+        rangement,
         numSecu: formaterNumSecu(h.NUM_SECU, h.NUMERO),
         nom: h.NOM || "",
         prenoms: h.PRENOMS || "",
@@ -1074,16 +1232,35 @@ app.get("/api/historique", async (req, res) => {
         agenceOrigine: agOrig,
         agenceOrigineNorm: normaliserAgence(agOrig),
         sousPrefecture: normaliserTexte(h["SOUS-PREFECTURE"] || ""),
-        lieuPrecis: h.LIEU_PRECIS || "",
+        lieuPrecis,
         retirePar: h.RETIRE_PAR || "",
         telephone: formaterTelephone10(h.TELEPHONE_RETRAIT),
         dateRetrait: formaterDateFR(h.DATE_RETRAIT),
+        dateRetraitIso: isoDate,
         agenceRetrait: agRet,
-        agenceRetraitNorm: normaliserAgence(agRet)
-      };
-    });
+        agenceRetraitNorm: normaliserAgence(agRet),
+        modeDistribution: estInSitu ? "IN_SITU" : "STOCK"
+      });
 
-    res.json(list);
+      if (list.length >= limite) break;
+    }
+
+    // Rétrocompatibilité : si le client attend directement un tableau ou un objet,
+    // on peut renvoyer un objet structuré clair et exploitable.
+    res.json({
+      ok: true,
+      dateDuJourIso: todayIso,
+      dateDebut: allFlag ? null : dateDebut,
+      dateFin: allFlag ? null : dateFin,
+      all: allFlag,
+      count: list.length,
+      stats: {
+        total: list.length,
+        inSitu: totalInSitu,
+        stock: totalStock
+      },
+      items: list
+    });
   } catch (err) {
     res.status(500).json({ error: "Erreur historique : " + err.message });
   }
@@ -1268,7 +1445,7 @@ app.post("/api/import/finaliser", async (req, res) => {
   }
 });
 
-// --- 7c. Consulter l'historique détaillé des anomalies d'import ---
+// --- 7c. Consulter l'historillé détaillé des anomalies d'import ---
 app.get("/api/import/logs", async (req, res) => {
   try {
     if (!estGestionnaireOuSuperviseur(req.query.role, req.query.agence)) {
